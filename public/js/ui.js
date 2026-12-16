@@ -111,6 +111,50 @@
 
   /* -------------------------------- lobby ------------------------------ */
 
+  // Host-only button that removes a player from the room.
+  function kickBtn(view, ctx, p) {
+    if (ctx.myId !== view.hostId || p.id === ctx.myId) return "";
+    return (
+      '<button class="mini kick" data-act="kick" data-id="' +
+      esc(p.id) +
+      '" data-name="' +
+      esc(p.name) +
+      '" aria-label="Kick ' +
+      esc(p.name) +
+      '">Kick</button>'
+    );
+  }
+
+  // Everyone in the room without a seat, with Kick buttons for the host.
+  function watchers(view, ctx, title) {
+    var list = [];
+    view.order.forEach(function (id) {
+      var p = view.players[id];
+      if (p && !p.team) list.push(p);
+    });
+    if (!list.length) return "";
+    return (
+      '<div class="card unassigned"><h3>' +
+      title +
+      '</h3><ul class="people">' +
+      list
+        .map(function (p) {
+          return (
+            '<li><span class="slot-name">' +
+            esc(p.name) +
+            (p.id === ctx.myId ? " (you)" : "") +
+            (p.connected === false ? " (offline)" : "") +
+            (p.id === view.hostId ? " 👑" : "") +
+            "</span>" +
+            kickBtn(view, ctx, p) +
+            "</li>"
+          );
+        })
+        .join("") +
+      "</ul></div>"
+    );
+  }
+
   function slot(view, ctx, team, role) {
     var p = playerAt(view, team, role);
     var mine = p && p.id === ctx.myId;
@@ -126,6 +170,7 @@
       if (mine)
         inner +=
           '<button class="mini" data-act="leave">Leave</button>';
+      else inner += kickBtn(view, ctx, p);
     } else {
       inner =
         '<button class="join-slot" data-act="pick" data-team="' +
@@ -150,11 +195,6 @@
     var roomCode = String(view.roomCode || "");
     var shareUrl =
       location.origin + location.pathname + "?room=" + encodeURIComponent(roomCode);
-    var unassigned = [];
-    view.order.forEach(function (id) {
-      var p = view.players[id];
-      if (p && !p.team) unassigned.push(p);
-    });
 
     var isHost = ctx.myId === view.hostId;
     var ready =
@@ -236,15 +276,7 @@
       slot(view, ctx, "blue", "guesser") +
       "</div>" +
       "</div>" +
-      (unassigned.length
-        ? '<div class="card unassigned"><h3>Not on a team</h3><p>' +
-          unassigned
-            .map(function (p) {
-              return esc(p.name) + (p.id === ctx.myId ? " (you)" : "");
-            })
-            .join(", ") +
-          "</p></div>"
-        : "") +
+      watchers(view, ctx, "Not on a team") +
       configHtml +
       (isHost
         ? '<button class="primary big" data-act="start"' +
@@ -652,6 +684,13 @@
   /* ------------------------------- render ------------------------------ */
 
   function render(view, ctx) {
+    var html = screen(view, ctx);
+    // Mid-game, list spectators so the host can remove an uninvited one.
+    if (view.phase !== "lobby" && view.players) html += watchers(view, ctx, "Watching");
+    return html;
+  }
+
+  function screen(view, ctx) {
     switch (view.phase) {
       case "lobby":
         return lobby(view, ctx);

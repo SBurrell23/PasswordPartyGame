@@ -335,6 +335,26 @@ test("leaving: lobby frees the seat at once; mid-game keeps the seat offline", (
   assert.notStrictEqual(e.state.hostId, "host", "host leaving mid-game hands off immediately");
 });
 
+test("kick: host only, never self, anyone in lobby, only spectators mid-game", () => {
+  const e = setup();
+  e.addPlayer("x", "Lurker");
+  assert.strictEqual(e.kick("a", "x"), false, "non-host can't kick");
+  assert.strictEqual(e.kick("host", "host"), false, "host can't kick self");
+  assert.strictEqual(e.kick("host", "nobody"), false);
+  assert.ok(e.kick("host", "c") && !e.state.players.c, "lobby: seated player removed");
+  assert.ok(!e.state.order.includes("c"));
+  e.addPlayer("c", "C");
+  e.dispatch("c", { type: "pickTeam", team: "blue", role: "guesser" });
+  e.dispatch("host", { type: "start" });
+  assert.strictEqual(e.state.phase, "decision");
+  assert.strictEqual(e.kick("host", "c"), false, "mid-game: seated player stays");
+  assert.ok(e.kick("host", "x") && !e.state.players.x, "mid-game: spectator removed");
+  // Kick via dispatch is ignored: the room handles it (so it can close sockets).
+  e.addPlayer("y", "Y");
+  e.dispatch("host", { type: "kick", id: "y" });
+  assert.ok(e.state.players.y);
+});
+
 test("timers fire in order and only once", () => {
   const e = setup();
   e.dispatch("host", { type: "start" });

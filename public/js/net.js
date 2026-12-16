@@ -107,7 +107,7 @@
         if (msg.type === "kicked") {
           done = true;
           clearInterval(self.hbTimer);
-          self._emit("kicked");
+          self._emit("kicked", msg.reason === "host" ? "host" : "replaced");
           return;
         }
         self._emit("message", msg);
@@ -115,10 +115,10 @@
 
       ws.onclose = function (e) {
         if (done) return;
-        if (e.code === 4001) {
+        if (e.code === 4001 || e.code === 4003) {
           done = true;
           clearInterval(self.hbTimer);
-          self._emit("kicked");
+          self._emit("kicked", e.code === 4003 ? "host" : "replaced");
           return;
         }
         var type =

@@ -376,6 +376,20 @@ P.handOffHost = function () {
   }
 };
 
+// The host removes someone. Allowed for anyone in the lobby, and for
+// spectators (no seat) mid-game; seated players can't be removed mid-game
+// because the game needs all four seats. Returns true if they were removed.
+P.kick = function (byId, targetId) {
+  var s = this.state;
+  if (byId !== s.hostId || targetId === byId) return false;
+  var p = s.players[targetId];
+  if (!p) return false;
+  if (s.phase !== "lobby" && p.team) return false;
+  this.deletePlayer(targetId);
+  this.change();
+  return true;
+};
+
 // A player chose to leave (not just a dropped connection).
 P.leave = function (id) {
   var p = this.state.players[id];
