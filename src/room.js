@@ -30,7 +30,6 @@ const SOCKET_SILENCE_MS = 40000; // no ping for this long => socket is dead
 const HELLO_TIMEOUT_MS = 15000; // sockets must identify themselves quickly
 const EMPTY_ROOM_TTL_MS = 6 * 60 * 60 * 1000; // delete a room idle this long
 const UNUSED_ROOM_TTL_MS = 30 * 60 * 1000; // created but nobody ever joined
-const MAX_BANNED = 200; // kicked tokens remembered per room
 
 function randomHex(bytes) {
   const a = new Uint8Array(bytes);
@@ -186,8 +185,6 @@ export class Room extends DurableObject {
     const att = this.att(ws);
 
     if (msg.type === "hello") this.onHello(ws, att, msg);
-    else if (msg.type === "action" && att.pid && msg.action && msg.action.type === "kick")
-      this.kick(att.pid, msg.action.id);
     else if (msg.type === "action" && att.pid) this.engine.dispatch(att.pid, msg.action);
     else if (msg.type === "leave" && att.pid) {
       ws.serializeAttachment({ ...att, pid: null, left: true });
@@ -200,30 +197,6 @@ export class Room extends DurableObject {
     await this.flush();
   }
 
-  // Host removes a player: drop them from the game, close their sockets, and
-  // refuse their token from now on so their page can't just rejoin.
-  kick(byPid, targetPid) {
-    if (typeof targetPid !== "string") return;
-    if (!this.engine.kick(byPid, targetPid)) return;
-    const banned = this.meta.banned || (this.meta.banned = []);
-    for (const [token, pid] of Object.entries(this.meta.tokens)) {
-      if (pid === targetPid) {
-        delete this.meta.tokens[token];
-        banned.push(token);
-      }
-    }
-    if (banned.length > MAX_BANNED) banned.splice(0, banned.length - MAX_BANNED);
-    this.dirty = true; // meta is saved together with the engine
-    for (const ws of this.sockets()) {
-      if (this.att(ws).pid !== targetPid) continue;
-      ws.serializeAttachment({ ...this.att(ws), pid: null });
-      this.send(ws, { type: "kicked", reason: "host" });
-      try {
-        ws.close(4003, "Removed by host");
-      } catch (e) {}
-    }
-  }
-
   onHello(ws, att, msg) {
     if (att.pid) {
       // Already seated: a repeat hello is just a rename.
@@ -233,11 +206,6 @@ export class Room extends DurableObject {
     const token = typeof msg.token === "string" ? msg.token : "";
     if (!/^[0-9a-f]{32}$/.test(token)) {
       ws.close(4400, "Bad hello");
-      return;
-    }
-    if (this.meta.banned && this.meta.banned.includes(token)) {
-      this.send(ws, { type: "kicked", reason: "host" });
-      ws.close(4003, "Removed by host");
       return;
     }
     const st = this.engine.state;

@@ -266,21 +266,15 @@
       }
       applyState(msg.state);
     });
-    net.on("kicked", function (reason) {
-      // Removed by the host, or this player connected from another tab/device.
-      // Either way: stop, don't fight or reconnect.
+    net.on("kicked", function () {
+      // This player connected from another tab/device. Stop, don't fight.
       if (!mine()) return;
       stopGame();
       try {
         store("sessionStorage").removeItem(SESSION_KEY);
       } catch (e) {}
       showHome();
-      setStatus(
-        reason === "host"
-          ? "The host removed you from that room."
-          : "You were signed out because this player joined from another tab or device.",
-        true
-      );
+      setStatus("You were signed out because this player joined from another tab or device.", true);
     });
     net.on("lost", function (err) {
       if (!mine()) return;
@@ -623,10 +617,6 @@
         break;
       case "leaveGame":
         leaveGame();
-        break;
-      case "kick":
-        if (window.confirm("Remove " + (btn.getAttribute("data-name") || "this player") + " from the room?"))
-          sendAction({ type: "kick", id: btn.getAttribute("data-id") });
         break;
       default:
         break;
