@@ -1019,3 +1019,66 @@ input[type="range"]:disabled::-moz-range-thumb {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- reliability additions ---- */
+
+/* Status banner is sticky so "reconnecting…" is visible on any screen. */
+.status.show {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(35, 19, 10, 0.92);
+  border-radius: 10px;
+  padding: 4px 10px;
+}
+
+/* Client lost the host: freeze the stale screen until we're back. */
+.app.offline {
+  opacity: 0.55;
+  pointer-events: none;
+  filter: grayscale(0.4);
+}
+
+.mini.ghost {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.leave-end {
+  display: block;
+  margin: 14px auto 0;
+}
+
+.resume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  border: 2px solid var(--amber);
+}
+.resume span {
+  flex: 1 1 200px;
+}
+
+/* Page background must cover overscroll / short pages (was white on iOS). */
+html {
+  background: #180c04;
+}
+
+/* Round-by-round table: scroll inside its card instead of widening the page. */
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 0 -6px;
+}
+@media (max-width: 480px) {
+  .stats-table {
+    font-size: 13px;
+  }
+  .stats-table th,
+  .stats-table td {
+    padding: 6px 4px;
+  }
+}

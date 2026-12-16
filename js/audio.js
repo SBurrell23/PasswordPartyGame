@@ -35,6 +35,9 @@
   function SoundManager() {
     this.settings = loadSettings();
     this.lastCueId = null;
+    this.ctx = null; // Web Audio context (created on first user gesture)
+    this.gains = null; // Map-like: element index -> GainNode
+    this.unlocked = false;
 
     this.effects = {
       correct: new Audio("assets/sounds/effects/correct.wav"),
@@ -59,6 +62,84 @@
     this.startMusic();
     this.installAutoplayRecovery();
   }
+
+  SoundManager.prototype._all = function () {
+    return [
+      this.effects.correct,
+      this.effects.playPass,
+      this.effects.skip,
+      this.effects.nextTurn,
+      this.effects.wrongTimeout,
+      this.tick,
+      this.music,
+    ];
+  };
+
+  // Volume for an element: iOS ignores HTMLMediaElement.volume, so once Web
+  // Audio is available each element is routed through its own GainNode.
+  SoundManager.prototype._setVol = function (audio, v) {
+    var i = this._all().indexOf(audio);
+    if (this.gains && this.gains[i]) {
+      this.gains[i].gain.value = v;
+      audio.volume = 1;
+    } else {
+      audio.volume = v;
+    }
+  };
+
+  // Must run inside a user gesture. Unlocks every element for later
+  // programmatic play() (iOS/Safari), and sets up Web Audio gain routing.
+  SoundManager.prototype.unlock = function () {
+    var self = this;
+    if (!this.ctx) {
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          var ctx = new AC();
+          var gains = [];
+          this._all().forEach(function (a) {
+            var src = ctx.createMediaElementSource(a);
+            var g = ctx.createGain();
+            src.connect(g);
+            g.connect(ctx.destination);
+            gains.push(g);
+          });
+          this.ctx = ctx;
+          this.gains = gains;
+          this.applyVolumes();
+        }
+      } catch (e) {
+        this.ctx = null;
+        this.gains = null;
+      }
+    }
+    if (this.ctx && this.ctx.state !== "running") {
+      try {
+        var r = this.ctx.resume();
+        if (r && r.catch) r.catch(function () {});
+      } catch (e) {}
+    }
+    if (this.unlocked) return;
+    this.unlocked = true;
+    this._all().forEach(function (a) {
+      if (a === self.music || !a.paused) return;
+      try {
+        a.muted = true;
+        var p = a.play();
+        var done = function () {
+          a.pause();
+          a.currentTime = 0;
+          a.muted = false;
+        };
+        if (p && p.then) p.then(done, function () {
+          a.muted = false;
+        });
+        else done();
+      } catch (e) {
+        a.muted = false;
+      }
+    });
+  };
 
   SoundManager.prototype._forEachAudio = function (fn) {
     fn(this.effects.correct);
@@ -85,29 +166,25 @@
   };
 
   SoundManager.prototype.applyVolumes = function () {
-    this.music.volume = this.settings.music;
-    this.tick.volume = this.settings.fx;
-    this.effects.correct.volume = this.settings.fx;
-    this.effects.playPass.volume = fxWithGain(this.settings.fx, PLAY_PASS_GAIN);
-    this.effects.skip.volume = this.settings.fx;
-    this.effects.nextTurn.volume = this.settings.fx;
-    this.effects.wrongTimeout.volume = this.settings.fx;
+    var fx = this.settings.fx;
+    this._setVol(this.music, this.settings.music);
+    this._setVol(this.tick, fx);
+    this._setVol(this.effects.correct, fx);
+    this._setVol(this.effects.playPass, fxWithGain(fx, PLAY_PASS_GAIN));
+    this._setVol(this.effects.skip, fx);
+    this._setVol(this.effects.nextTurn, fx);
+    this._setVol(this.effects.wrongTimeout, fx);
   };
 
   SoundManager.prototype.setMusicVolume = function (v) {
     this.settings.music = clamp01(v, this.settings.music);
-    this.music.volume = this.settings.music;
+    this.applyVolumes();
     this.saveSettings();
   };
 
   SoundManager.prototype.setFxVolume = function (v) {
     this.settings.fx = clamp01(v, this.settings.fx);
-    this.tick.volume = this.settings.fx;
-    this.effects.correct.volume = this.settings.fx;
-    this.effects.playPass.volume = fxWithGain(this.settings.fx, PLAY_PASS_GAIN);
-    this.effects.skip.volume = this.settings.fx;
-    this.effects.nextTurn.volume = this.settings.fx;
-    this.effects.wrongTimeout.volume = this.settings.fx;
+    this.applyVolumes();
     this.saveSettings();
   };
 
@@ -131,21 +208,22 @@
 
   SoundManager.prototype.installAutoplayRecovery = function () {
     var self = this;
-    function resume() {
-      self.startMusic();
-      document.removeEventListener("pointerdown", resume);
-      document.removeEventListener("keydown", resume);
-      document.removeEventListener("touchstart", resume);
+    // Every gesture re-checks: iOS suspends audio after calls/app switches.
+    function onGesture() {
+      self.unlock();
+      if (self.music.paused) self.startMusic();
     }
-    document.addEventListener("pointerdown", resume);
-    document.addEventListener("keydown", resume);
-    document.addEventListener("touchstart", resume);
+    document.addEventListener("pointerdown", onGesture, true);
+    document.addEventListener("keydown", onGesture, true);
+    document.addEventListener("touchend", onGesture, true);
   };
 
   SoundManager.prototype._playEffect = function (audio, gain) {
     if (!audio) return;
-    audio.currentTime = 0;
-    audio.volume = fxWithGain(this.settings.fx, gain);
+    try {
+      audio.currentTime = 0;
+    } catch (e) {}
+    this._setVol(audio, fxWithGain(this.settings.fx, gain));
     var p;
     try {
       p = audio.play();
@@ -153,13 +231,16 @@
     } catch (e) {}
   };
 
-  SoundManager.prototype.consumeCue = function (cue) {
+  // `hostNow` is the host's clock when the view was built; comparing against it
+  // (not this device's clock) keeps cues working when phone clocks disagree.
+  SoundManager.prototype.consumeCue = function (cue, hostNow) {
     if (!cue || typeof cue.id === "undefined") return;
     if (this.lastCueId === cue.id) return;
     this.lastCueId = cue.id;
 
     // Ignore old cues received during a reconnect/join snapshot.
-    if (cue.ts && Date.now() - cue.ts > 4000) return;
+    var now = typeof hostNow === "number" ? hostNow : Date.now();
+    if (cue.ts && now - cue.ts > 4000) return;
 
     if (cue.name === "correct") this._playEffect(this.effects.correct);
     else if (cue.name === "play-pass")

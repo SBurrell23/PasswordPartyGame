@@ -1,33 +1,133 @@
 /*
  * app.js — glue between networking, the engine, and the UI.
  *
- * Host runs the GameEngine and broadcasts a per-player filtered view whenever
+ * Host runs the GameEngine and sends a per-player filtered view whenever
  * state changes. Clients just receive views and render them. All UI buttons are
  * delegated through data-act attributes handled here.
+ *
+ * Identity: every browser tab has a secret random token. A client sends it in
+ * its `hello`; the host maps token -> public player id. When a phone drops and
+ * reconnects (new PeerJS peer id), the same token puts it back in its seat.
+ * Tokens never appear in the state that is broadcast to other players.
  */
 (function () {
   "use strict";
 
   var CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  var HOST_PID = "host";
+  var SESSION_KEY = "pwparty.session.v1"; // localStorage: resumable game
+  var TOKEN_KEY = "pwparty.token.v1"; // sessionStorage: this tab's identity
+  var SESSION_MAX_AGE = 6 * 60 * 60 * 1000;
+  var HELLO_TIMEOUT_MS = 10000;
+  var TAP_GUARD_MS = 350; // ignore taps right after the screen changes
 
   var net = null;
   var engine = null; // host only
   var currentView = null;
   var timeOffset = 0; // serverNow - clientNow
   var timerInterval = null;
-  var myName = "";
   var sound = null;
+  var myToken = null;
+  var lastSeq = null;
+  var lastScreenChange = 0;
+  var wakeLock = null;
+
+  // host-only identity maps
+  var tokens = {}; // token -> playerId
+  var peerToPlayer = {}; // peerId -> playerId
+  var playerToPeer = {}; // playerId -> peerId
+  var helloTimers = {}; // peerId -> timeout
+  var roomCode = null;
+
+  // client-only reconnect state
+  var client = null; // { code, name, reconnecting, attempts, timer, gen }
 
   var $ = function (id) {
     return document.getElementById(id);
   };
 
+  /* ------------------------------ helpers ----------------------------- */
+
+  function randomHex(bytes) {
+    var a = new Uint8Array(bytes);
+    (window.crypto || window.msCrypto).getRandomValues(a);
+    return Array.prototype.map
+      .call(a, function (b) {
+        return ("0" + b.toString(16)).slice(-2);
+      })
+      .join("");
+  }
+
   function genCode(len) {
+    var a = new Uint8Array(len || 4);
+    window.crypto.getRandomValues(a);
     var s = "";
-    for (var i = 0; i < (len || 4); i++) {
-      s += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
-    }
+    for (var i = 0; i < a.length; i++) s += CODE_CHARS[a[i] % CODE_CHARS.length];
     return s;
+  }
+
+  function cleanCode(code) {
+    return String(code || "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .slice(0, 8);
+  }
+
+  function store(kind) {
+    try {
+      return window[kind];
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function getTabToken() {
+    var ss = store("sessionStorage");
+    var t = null;
+    try {
+      t = ss && ss.getItem(TOKEN_KEY);
+    } catch (e) {}
+    if (!t || !/^[0-9a-f]{32}$/.test(t)) {
+      t = randomHex(16);
+      try {
+        ss && ss.setItem(TOKEN_KEY, t);
+      } catch (e) {}
+    }
+    return t;
+  }
+
+  function setTabToken(t) {
+    myToken = t;
+    try {
+      store("sessionStorage").setItem(TOKEN_KEY, t);
+    } catch (e) {}
+  }
+
+  function loadSession() {
+    try {
+      var s = JSON.parse(store("localStorage").getItem(SESSION_KEY) || "null");
+      if (!s || !s.code || Date.now() - (s.ts || 0) > SESSION_MAX_AGE) return null;
+      return s;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveSession(s) {
+    try {
+      s.ts = Date.now();
+      store("localStorage").setItem(SESSION_KEY, JSON.stringify(s));
+    } catch (e) {}
+  }
+
+  function clearSession() {
+    try {
+      store("localStorage").removeItem(SESSION_KEY);
+    } catch (e) {}
+  }
+
+  function errType(err) {
+    return err && err.type ? err.type : String(err);
   }
 
   function setStatus(msg, isError) {
@@ -36,110 +136,288 @@
     el.className = "status" + (isError ? " error" : "") + (msg ? " show" : "");
   }
 
+  function setBusy(busy) {
+    $("createBtn").disabled = busy;
+    $("joinBtn").disabled = busy;
+    var r = $("resumeBtn");
+    if (r) r.disabled = busy;
+  }
+
   function showApp() {
     $("home").classList.add("hidden");
     $("app").classList.remove("hidden");
+    requestWakeLock();
+  }
+
+  function showHome() {
+    $("app").classList.add("hidden");
+    $("app").classList.remove("offline");
+    $("app").innerHTML = "";
+    $("home").classList.remove("hidden");
+    var foot = $("footer");
+    if (foot) foot.style.display = "";
+    currentView = null;
+    if (sound) sound.stopTicking();
+    releaseWakeLock();
+    renderResume();
+    setBusy(false);
   }
 
   /* ----------------------------- host path ---------------------------- */
 
-  function createLobby(name, attempt) {
+  function resetHostMaps() {
+    tokens = {};
+    peerToPlayer = {};
+    playerToPeer = {};
+    for (var p in helloTimers) clearTimeout(helloTimers[p]);
+    helloTimers = {};
+  }
+
+  // opts.code + opts.saved => resume a saved game under the same room code.
+  function createLobby(name, opts, attempt) {
+    opts = opts || {};
     attempt = attempt || 0;
-    var code = genCode(4);
-    setStatus("Creating lobby…");
+    var code = opts.code || genCode(4);
+    setStatus(opts.saved ? "Restoring lobby " + code + "…" : "Creating lobby…");
+    setBusy(true);
+    stopClient();
     if (net) net.destroy();
     net = new Net();
+    if (engine) engine.destroy();
+    engine = null;
+    resetHostMaps();
 
-    engine = new GameEngine(onEngineChange);
-
+    net.on("peeropen", function (peerId) {
+      // A connection that never says hello is dropped.
+      helloTimers[peerId] = setTimeout(function () {
+        delete helloTimers[peerId];
+        if (!peerToPlayer[peerId]) net.closePeer(peerId);
+      }, HELLO_TIMEOUT_MS);
+    });
     net.on("data", function (peerId, msg) {
-      if (!msg) return;
-      if (msg.type === "hello") {
-        engine.addPlayer(peerId, msg.name);
-      } else if (msg.type === "action") {
-        engine.dispatch(peerId, msg.action);
+      if (!engine) return;
+      if (msg.type === "hello") onHello(peerId, msg);
+      else if (msg.type === "action") {
+        var pid = peerToPlayer[peerId];
+        if (pid) engine.dispatch(pid, msg.action);
       }
     });
     net.on("peerclose", function (peerId) {
-      engine.removePlayer(peerId);
+      clearTimeout(helloTimers[peerId]);
+      delete helloTimers[peerId];
+      var pid = peerToPlayer[peerId];
+      delete peerToPlayer[peerId];
+      if (pid && playerToPeer[pid] === peerId) {
+        delete playerToPeer[pid];
+        if (engine) engine.removePlayer(pid);
+      }
     });
     net.on("error", function (err) {
-      setStatus("Network error: " + (err && err.type ? err.type : err), true);
+      // Transient signalling hiccups are retried automatically.
+      var t = errType(err);
+      if (t === "network" || t === "server-error" || t === "socket-error" || t === "socket-closed") {
+        setStatus("Connection hiccup — retrying…", true);
+        setTimeout(function () {
+          if (net) net.ensureSignalling();
+        }, 2000);
+      }
     });
 
     net
       .host(code)
-      .then(function (id) {
-        engine.setHost(id, name);
+      .then(function () {
+        roomCode = code;
+        if (opts.saved) {
+          engine = GameEngine.restore(opts.saved.engine, onEngineChange);
+          tokens = opts.saved.tokens || {};
+          engine.state.roomCode = code;
+          engine.resumeTimers();
+          engine.change();
+        } else {
+          engine = new GameEngine(onEngineChange);
+          engine.state.roomCode = code;
+          engine.setHost(HOST_PID, name);
+        }
         if (sound) sound.playLocal("skip");
         setStatus("");
+        setBusy(false);
         showApp();
       })
       .catch(function (err) {
-        if (err && err.type === "unavailable-id" && attempt < 6) {
-          createLobby(name, attempt + 1);
+        if (errType(err) === "unavailable-id" && attempt < 6) {
+          if (opts.code) {
+            // Our old id may linger on the server for a few seconds after a reload.
+            setTimeout(function () {
+              createLobby(name, opts, attempt + 1);
+            }, 2500);
+          } else {
+            createLobby(name, opts, attempt + 1);
+          }
         } else {
-          setStatus(
-            "Could not create lobby: " + (err && err.type ? err.type : err),
-            true
-          );
+          if (net) net.destroy();
+          net = null;
+          setBusy(false);
+          setStatus("Could not create lobby: " + errType(err), true);
         }
       });
   }
 
+  function onHello(peerId, msg) {
+    clearTimeout(helloTimers[peerId]);
+    delete helloTimers[peerId];
+    if (peerToPlayer[peerId]) {
+      // Already seated: a repeat hello is just a rename.
+      engine.rename(peerToPlayer[peerId], msg.name);
+      return;
+    }
+    var token = typeof msg.token === "string" ? msg.token : "";
+    if (!/^[0-9a-f]{32}$/.test(token)) {
+      net.closePeer(peerId);
+      return;
+    }
+    var pid = tokens[token];
+    if (!pid || pid === HOST_PID) {
+      pid = "p" + randomHex(4);
+      tokens[token] = pid;
+    }
+    // Same player reconnecting: retire their old link first.
+    var oldPeer = playerToPeer[pid];
+    if (oldPeer && oldPeer !== peerId) {
+      delete peerToPlayer[oldPeer];
+      delete playerToPeer[pid];
+      net.closePeer(oldPeer);
+    }
+    peerToPlayer[peerId] = pid;
+    playerToPeer[pid] = peerId;
+    engine.addPlayer(pid, msg.name); // triggers a broadcast incl. this peer
+  }
+
   function onEngineChange(state) {
-    // Host renders its own filtered view and pushes views to everyone else.
-    currentView = GameEngine.viewFor(state, net.myId);
+    currentView = GameEngine.viewFor(state, HOST_PID);
     timeOffset = 0;
     renderApp();
-    net.broadcast(function (peerId) {
-      return { type: "state", state: GameEngine.viewFor(state, peerId) };
+    for (var peerId in peerToPlayer) {
+      net.sendTo(peerId, {
+        type: "state",
+        state: GameEngine.viewFor(state, peerToPlayer[peerId]),
+      });
+    }
+    saveSession({
+      role: "host",
+      code: roomCode,
+      name: (state.players[HOST_PID] || {}).name || "Host",
+      engine: engine ? engine.serialize() : { state: state },
+      tokens: tokens,
     });
   }
 
   /* ---------------------------- client path --------------------------- */
 
+  function stopClient() {
+    if (client) {
+      clearTimeout(client.timer);
+      client.gen++;
+    }
+    client = null;
+  }
+
   function joinLobby(code, name) {
-    code = String(code || "").trim().toUpperCase();
+    code = cleanCode(code);
     if (!code) {
       setStatus("Enter a room code to join.", true);
       return;
     }
+    stopClient();
+    if (engine) engine.destroy();
+    engine = null;
+    client = { code: code, name: name, reconnecting: false, attempts: 0, timer: null, gen: 0 };
+    setBusy(true);
     setStatus("Joining " + code + "…");
+    connectClient();
+  }
+
+  function connectClient() {
+    var c = client;
+    if (!c) return;
+    var gen = ++c.gen;
     if (net) net.destroy();
     net = new Net();
 
     net.on("data", function (peerId, msg) {
-      if (msg && msg.type === "state") applyState(msg.state);
+      if (msg.type === "state" && msg.state && typeof msg.state === "object") {
+        applyState(msg.state);
+      }
     });
     net.on("hostclose", function () {
-      setStatus("Lost connection to the host.", true);
-    });
-    net.on("error", function (err) {
-      setStatus("Network error: " + (err && err.type ? err.type : err), true);
+      if (client === c && c.gen === gen) beginReconnect();
     });
 
     net
-      .join(code)
+      .join(c.code)
       .then(function () {
-        net.sendToHost({ type: "hello", name: name });
-        if (sound) sound.playLocal("skip");
+        if (client !== c || c.gen !== gen) return;
+        net.sendToHost({ type: "hello", name: c.name, token: myToken });
+        saveSession({ role: "client", code: c.code, name: c.name, token: myToken });
+        if (!c.reconnecting && sound) sound.playLocal("skip");
+        c.reconnecting = false;
+        c.attempts = 0;
+        $("app").classList.remove("offline");
         setStatus("");
+        setBusy(false);
         showApp();
       })
       .catch(function (err) {
-        var t = err && err.type ? err.type : err;
+        if (client !== c || c.gen !== gen) return;
+        if (c.reconnecting) {
+          scheduleReconnect();
+          return;
+        }
+        var t = errType(err);
         var friendly =
           t === "peer-unavailable"
-            ? "No lobby found with that code."
+            ? "No lobby found with code " + c.code + "."
+            : t === "timeout"
+            ? "Couldn't reach the host. Check the code and that you're both online."
             : "Could not join: " + t;
+        stopClient();
+        if (net) net.destroy();
+        net = null;
+        setBusy(false);
         setStatus(friendly, true);
       });
   }
 
+  function beginReconnect() {
+    if (!client) return;
+    client.reconnecting = true;
+    client.attempts = 0;
+    $("app").classList.add("offline");
+    if (sound) sound.stopTicking();
+    setStatus("Connection lost — reconnecting…", true);
+    scheduleReconnect(300);
+  }
+
+  function scheduleReconnect(delay) {
+    var c = client;
+    if (!c) return;
+    c.attempts++;
+    if (c.attempts > 40) {
+      stopClient();
+      if (net) net.destroy();
+      net = null;
+      showHome();
+      setStatus("Lost connection to the host. Tap Rejoin to try again.", true);
+      return;
+    }
+    clearTimeout(c.timer);
+    var wait = delay != null ? delay : Math.min(5000, 1000 + c.attempts * 500);
+    setStatus("Connection lost — reconnecting (try " + c.attempts + ")…", true);
+    c.timer = setTimeout(connectClient, wait);
+  }
+
   function applyState(view) {
     currentView = view;
-    timeOffset = (view.serverNow || Date.now()) - Date.now();
+    timeOffset = (Number(view.serverNow) || Date.now()) - Date.now();
     renderApp();
   }
 
@@ -147,19 +425,64 @@
 
   function sendAction(action) {
     if (!net) return;
-    if (net.isHost) engine.dispatch(net.myId, action);
-    else net.sendToHost({ type: "action", action: action });
+    if (engine) engine.dispatch(HOST_PID, action);
+    else if (net.hostConnected()) net.sendToHost({ type: "action", action: action });
+  }
+
+  function myId() {
+    return engine ? HOST_PID : currentView && currentView.you;
   }
 
   /* ------------------------------ rendering --------------------------- */
 
+  // Re-rendering replaces #app's HTML; keep whatever the user is typing or
+  // dragging so a state update from someone else doesn't wipe it.
+  function captureFocus() {
+    var el = document.activeElement;
+    if (!el || !$("app").contains(el) || el.tagName !== "INPUT") return null;
+    var key = el.id ? "#" + el.id : el.getAttribute("data-cfg") ? '[data-cfg="' + el.getAttribute("data-cfg") + '"]' : null;
+    if (!key) return null;
+    var f = { key: key, value: el.value, start: null, end: null };
+    try {
+      f.start = el.selectionStart;
+      f.end = el.selectionEnd;
+    } catch (e) {}
+    return f;
+  }
+
+  function restoreFocus(f) {
+    if (!f) return;
+    var el = document.querySelector("#app " + f.key);
+    if (!el || el.disabled) return;
+    el.value = f.value;
+    try {
+      el.focus({ preventScroll: true });
+    } catch (e) {
+      el.focus();
+    }
+    try {
+      if (f.start != null) el.setSelectionRange(f.start, f.end);
+    } catch (e) {}
+    var unit = el.getAttribute("data-unit");
+    if (unit != null) {
+      var out = document.querySelector('[data-cfg-val="' + el.getAttribute("data-cfg") + '"]');
+      if (out) out.textContent = el.value + unit;
+    }
+  }
+
   function renderApp() {
     if (!currentView) return;
-    var ctx = { myId: net.myId, isHost: net.isHost };
+    var ctx = { myId: myId(), isHost: !!engine };
+    if (currentView.seq !== lastSeq) {
+      lastSeq = currentView.seq;
+      lastScreenChange = Date.now();
+    }
+    var focus = captureFocus();
     $("app").innerHTML = UI.render(currentView, ctx);
+    restoreFocus(focus);
     var foot = $("footer");
     if (foot) foot.style.display = currentView.phase === "lobby" ? "" : "none";
-    if (sound) sound.consumeCue(currentView.soundCue);
+    if (sound) sound.consumeCue(currentView.soundCue, Number(currentView.serverNow) || Date.now());
     startTimerTick();
   }
 
@@ -187,12 +510,49 @@
     else fill.classList.remove("low");
 
     // Tick only during active turns and only for the final 4 seconds.
+    var offline = $("app").classList.contains("offline");
     if (sound) {
-      if (currentView.phase === "turn" && remaining > 0 && remaining <= 4000)
+      if (currentView.phase === "turn" && !offline && remaining > 0 && remaining <= 4000)
         sound.startTicking();
       else sound.stopTicking();
     }
   }
+
+  /* ---------------------- screen wake lock (phones) ------------------- */
+
+  function requestWakeLock() {
+    if (!("wakeLock" in navigator) || wakeLock || document.visibilityState !== "visible") return;
+    navigator.wakeLock
+      .request("screen")
+      .then(function (lock) {
+        wakeLock = lock;
+        lock.addEventListener("release", function () {
+          wakeLock = null;
+        });
+      })
+      .catch(function () {});
+  }
+
+  function releaseWakeLock() {
+    if (wakeLock) {
+      try {
+        wakeLock.release();
+      } catch (e) {}
+    }
+    wakeLock = null;
+  }
+
+  function onVisible() {
+    if (document.visibilityState !== "visible") return;
+    if (!$("app").classList.contains("hidden")) requestWakeLock();
+    if (engine && net) net.ensureSignalling();
+    // Phone came back from sleep: if the host link died, reconnect right away.
+    if (client && !client.reconnecting && net && !net.hostConnected() && currentView) {
+      beginReconnect();
+    }
+  }
+
+  /* ------------------------------ audio UI ---------------------------- */
 
   function bindAudioControls() {
     var soundUi = $("soundUi");
@@ -261,8 +621,12 @@
 
   function onAppClick(e) {
     var btn = e.target.closest("[data-act]");
-    if (!btn) return;
+    if (!btn || btn.disabled || !currentView) return;
     var act = btn.getAttribute("data-act");
+    var inGame = act === "decision" || act === "result" || act === "ready";
+    // A tap that lands just as the screen changes was meant for the old screen.
+    if (inGame && Date.now() - lastScreenChange < TAP_GUARD_MS) return;
+    var seq = currentView.seq;
     switch (act) {
       case "pick":
         sendAction({
@@ -278,13 +642,13 @@
         sendAction({ type: "start" });
         break;
       case "decision":
-        sendAction({ type: "decision", choice: btn.getAttribute("data-choice") });
+        sendAction({ type: "decision", choice: btn.getAttribute("data-choice"), seq: seq });
         break;
       case "result":
-        sendAction({ type: "turnResult", result: btn.getAttribute("data-result") });
+        sendAction({ type: "turnResult", result: btn.getAttribute("data-result"), seq: seq });
         break;
       case "ready":
-        sendAction({ type: "ready" });
+        sendAction({ type: "ready", seq: seq });
         break;
       case "returnLobby":
         sendAction({ type: "returnLobby" });
@@ -293,26 +657,52 @@
         sendAction({ type: "resetConfig" });
         break;
       case "rename":
-        var input = $("nameInput");
-        if (input && input.value.trim()) {
-          myName = input.value.trim();
-          sendAction({ type: "rename", name: myName });
-        }
+        doRename();
         break;
       case "copyCode":
-        copyText(currentView.hostId, btn, "Copied!");
+        copyText(currentView.roomCode, btn, "Copied!");
         break;
       case "copyLink":
         copyText(btn.getAttribute("data-link"), btn, "Copied!");
+        break;
+      case "leaveGame":
+        leaveGame();
         break;
       default:
         break;
     }
   }
 
+  function doRename() {
+    var input = $("nameInput");
+    var name = input ? GameEngine.cleanName(input.value, "") : "";
+    if (!name) return;
+    if (client) {
+      client.name = name;
+      saveSession({ role: "client", code: client.code, name: name, token: myToken });
+    }
+    sendAction({ type: "rename", name: name });
+    if (input) input.blur();
+  }
+
+  function leaveGame() {
+    var msg = engine
+      ? "Leave and end the game for everyone?"
+      : "Leave this game?";
+    if (!window.confirm(msg)) return;
+    clearSession();
+    stopClient();
+    if (engine) engine.destroy();
+    engine = null;
+    if (net) net.destroy();
+    net = null;
+    setStatus("");
+    showHome();
+  }
+
   function onAppChange(e) {
     var input = e.target.closest("[data-cfg]");
-    if (!input) return;
+    if (!input || !engine) return;
     var cfg = {};
     document.querySelectorAll("[data-cfg]").forEach(function (el) {
       cfg[el.getAttribute("data-cfg")] = el.value;
@@ -339,10 +729,16 @@
       }, 1200);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, done);
+      navigator.clipboard.writeText(text).then(done, fallback);
     } else {
+      fallback();
+    }
+    function fallback() {
       var ta = document.createElement("textarea");
       ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
       try {
@@ -353,25 +749,67 @@
     }
   }
 
+  /* --------------------------- resume banner -------------------------- */
+
+  function renderResume() {
+    var box = $("resume");
+    if (!box) return;
+    var s = loadSession();
+    if (!s) {
+      box.classList.add("hidden");
+      return;
+    }
+    $("resumeText").textContent =
+      s.role === "host"
+        ? "You were hosting room " + s.code + "."
+        : "You were in room " + s.code + " as " + (s.name || "Player") + ".";
+    box.classList.remove("hidden");
+  }
+
+  function resume() {
+    var s = loadSession();
+    if (!s) {
+      renderResume();
+      return;
+    }
+    if (s.role === "host" && s.engine) {
+      createLobby(s.name, { code: s.code, saved: s });
+    } else if (s.role === "client" && s.token) {
+      setTabToken(s.token);
+      joinLobby(s.code, s.name || "Player");
+    }
+  }
+
   /* ------------------------------- boot ------------------------------- */
 
   function boot() {
-    sound = new SoundManager();
+    myToken = getTabToken();
+    try {
+      sound = new SoundManager();
+    } catch (e) {
+      sound = null;
+    }
     bindAudioControls();
 
     var params = new URLSearchParams(location.search);
-    var presetRoom = params.get("room");
-    if (presetRoom) $("joinCode").value = presetRoom.toUpperCase();
+    var presetRoom = cleanCode(params.get("room"));
+    if (presetRoom) $("joinCode").value = presetRoom;
+    renderResume();
 
     $("createBtn").addEventListener("click", function () {
-      var name = $("hostName").value.trim() || "Host";
-      myName = name;
+      var name = GameEngine.cleanName($("hostName").value, "Host");
       createLobby(name);
     });
     $("joinBtn").addEventListener("click", function () {
-      var name = $("joinName").value.trim() || "Player";
-      myName = name;
+      var name = GameEngine.cleanName($("joinName").value, "Player");
+      // A fresh join from this tab gets a fresh identity unless it's resuming.
+      setTabToken(getTabToken());
       joinLobby($("joinCode").value, name);
+    });
+    $("resumeBtn").addEventListener("click", resume);
+    $("resumeDismiss").addEventListener("click", function () {
+      clearSession();
+      renderResume();
     });
 
     document.addEventListener("click", function (e) {
@@ -379,13 +817,30 @@
     });
     $("app").addEventListener("change", onAppChange);
     $("app").addEventListener("input", onAppInput);
+    $("app").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && e.target.id === "nameInput") doRename();
+    });
 
     // Enter-to-submit conveniences.
     $("hostName").addEventListener("keydown", function (e) {
       if (e.key === "Enter") $("createBtn").click();
     });
+    $("joinName").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") $("joinBtn").click();
+    });
     $("joinCode").addEventListener("keydown", function (e) {
       if (e.key === "Enter") $("joinBtn").click();
+    });
+
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pageshow", onVisible);
+    window.addEventListener("online", onVisible);
+    window.addEventListener("beforeunload", function (e) {
+      // Warn a host mid-game; their tab IS the server (the game can be resumed).
+      if (engine && currentView && currentView.phase !== "lobby") {
+        e.preventDefault();
+        e.returnValue = "";
+      }
     });
   }
 

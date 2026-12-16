@@ -20,13 +20,76 @@
     return JSON.parse(JSON.stringify(obj));
   }
 
+  var LOBBY_GRACE_MS = 30000; // offline players keep their lobby seat this long
+
+  // Player names arrive from untrusted peers: force a short single-line string.
+  function cleanName(name, fallback) {
+    if (typeof name !== "string") return fallback;
+    var n = name.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+    n = Array.from(n).slice(0, 20).join("");
+    return n || fallback;
+  }
+  GameEngine.cleanName = cleanName;
+
   function GameEngine(onChange) {
     this.onChange = onChange || function () {};
     this.usedWords = {}; // words already used this game (kept off the wire)
     this.timer = null; // single active phase timer handle
     this.pendingDecider = null; // team whose giver decides next round (last scorer)
+    this.pruneTimers = {}; // playerId -> timeout for removing offline lobby players
     this.state = GameEngine.initialState();
   }
+
+  // Snapshot everything needed to rebuild the engine after a host page reload.
+  GameEngine.prototype.serialize = function () {
+    return {
+      state: clone(this.state),
+      usedWords: Object.keys(this.usedWords),
+      pendingDecider: this.pendingDecider,
+    };
+  };
+
+  GameEngine.restore = function (data, onChange) {
+    var e = new GameEngine(onChange);
+    var base = GameEngine.initialState();
+    var st = data.state || {};
+    for (var k in base) if (st.hasOwnProperty(k)) base[k] = st[k];
+    e.state = base;
+    (data.usedWords || []).forEach(function (w) {
+      e.usedWords[w] = true;
+    });
+    e.pendingDecider = data.pendingDecider || null;
+    // Everyone but the host has to reconnect before they count as online.
+    for (var id in e.state.players) {
+      if (id !== e.state.hostId) e.state.players[id].connected = false;
+    }
+    if (e.state.phase === "lobby") {
+      for (var pid in e.state.players) {
+        if (!e.state.players[pid].connected) e.schedulePrune(pid);
+      }
+    }
+    return e;
+  };
+
+  // Re-arm whichever phase timer was running when the snapshot was taken.
+  GameEngine.prototype.resumeTimers = function () {
+    var s = this.state;
+    var self = this;
+    var left = s.deadline ? Math.max(0, s.deadline - Date.now()) : 0;
+    if (s.phase === "decision") {
+      if (s.rerolling) {
+        this.schedule(function () {
+          self.beginRound(s.round);
+        }, 1200);
+      } else {
+        this.schedule(this.resolveDecision, left);
+      }
+    } else if (s.phase === "turn") {
+      this.schedule(this.timeoutTurn, left);
+    } else if (s.phase === "roundEnd" && s.deadline) {
+      this.schedule(this.advanceFromRoundEnd, left);
+    }
+  };
 
   GameEngine.initialState = function () {
     return {
@@ -43,6 +106,7 @@
       players: {}, // id -> { id, name, team, role, connected }
       order: [], // join order of player ids
       hostId: null,
+      roomCode: null,
       round: 0,
       half: 1,
       scores: { red: 0, blue: 0 },
@@ -60,6 +124,8 @@
       deadline: null, // epoch ms for the active timer
       lastResult: null, // { scoringTeam, points, word }
       message: null,
+      rerolling: false, // both givers skipped; new word is about to be drawn
+      seq: 0, // bumps on every phase step; actions carry it to reject stale taps
       soundCueSeq: 0,
       soundCue: null,
     };
@@ -75,6 +141,12 @@
     this.onChange(this.state);
   };
 
+  // Advance the phase sequence number. Clients echo it back with in-game
+  // actions so a delayed double-tap can never apply to the next turn/round.
+  P.bump = function () {
+    this.state.seq = (this.state.seq || 0) + 1;
+  };
+
   P.emitSound = function (name) {
     this.state.soundCueSeq += 1;
     this.state.soundCue = {
@@ -82,6 +154,14 @@
       name: name,
       ts: Date.now(),
     };
+  };
+
+  // Stop every timer and detach; used when the host leaves or starts over.
+  P.destroy = function () {
+    this.clearTimer();
+    for (var id in this.pruneTimers) clearTimeout(this.pruneTimers[id]);
+    this.pruneTimers = {};
+    this.onChange = function () {};
   };
 
   P.clearTimer = function () {
@@ -160,8 +240,13 @@
   /* ------------------------------------------------------------------ */
 
   P.dispatch = function (senderId, action) {
-    if (!action || !action.type) return;
+    if (!action || typeof action !== "object" || typeof action.type !== "string")
+      return;
+    if (!this.state.players[senderId]) return;
     var isHost = senderId === this.state.hostId;
+    // In-game actions must match the phase the sender was looking at.
+    var gameActs = { decision: 1, turnResult: 1, ready: 1 };
+    if (gameActs[action.type] && action.seq !== this.state.seq) return;
     switch (action.type) {
       case "rename":
         this.rename(senderId, action.name);
@@ -208,13 +293,14 @@
   };
 
   P.addPlayer = function (id, name) {
+    this.cancelPrune(id);
     if (this.state.players[id]) {
       this.state.players[id].connected = true;
-      this.state.players[id].name = name || this.state.players[id].name;
+      this.state.players[id].name = cleanName(name, this.state.players[id].name);
     } else {
       this.state.players[id] = {
         id: id,
-        name: name || "Player",
+        name: cleanName(name, "Player"),
         team: null,
         role: null,
         connected: true,
@@ -224,23 +310,52 @@
     this.change();
   };
 
+  // A player's link dropped. They keep their seat (and can reconnect with
+  // their token); in the lobby an offline seat is freed after a grace period.
   P.removePlayer = function (id) {
     var p = this.state.players[id];
-    if (!p) return;
-    if (this.state.phase === "lobby") {
-      delete this.state.players[id];
-      var i = this.state.order.indexOf(id);
-      if (i >= 0) this.state.order.splice(i, 1);
-    } else {
-      p.connected = false;
+    if (!p || id === this.state.hostId) return;
+    p.connected = false;
+    if (this.state.phase === "lobby") this.schedulePrune(id);
+    // A giver dropping must not leave the other giver stuck on "ready".
+    if (this.state.phase === "roundEnd" || this.state.phase === "halftime") {
+      if (this.checkReady()) return;
     }
     this.change();
   };
 
+  P.schedulePrune = function (id) {
+    var self = this;
+    this.cancelPrune(id);
+    this.pruneTimers[id] = setTimeout(function () {
+      delete self.pruneTimers[id];
+      var p = self.state.players[id];
+      if (p && !p.connected && self.state.phase === "lobby") {
+        self.deletePlayer(id);
+        self.change();
+      }
+    }, LOBBY_GRACE_MS);
+  };
+
+  P.cancelPrune = function (id) {
+    if (this.pruneTimers[id]) {
+      clearTimeout(this.pruneTimers[id]);
+      delete this.pruneTimers[id];
+    }
+  };
+
+  P.deletePlayer = function (id) {
+    this.cancelPrune(id);
+    delete this.state.players[id];
+    var i = this.state.order.indexOf(id);
+    if (i >= 0) this.state.order.splice(i, 1);
+  };
+
   P.rename = function (id, name) {
     var p = this.state.players[id];
-    if (p && name) {
-      p.name = String(name).slice(0, 20);
+    var n = cleanName(name, "");
+    if (p && n && n !== p.name) {
+      p.name = n;
       this.change();
     }
   };
@@ -269,7 +384,7 @@
   };
 
   P.setConfig = function (cfg) {
-    if (this.state.phase !== "lobby" || !cfg) return;
+    if (this.state.phase !== "lobby" || !cfg || typeof cfg !== "object") return;
     var c = this.state.config;
     if (cfg.turnSeconds) c.turnSeconds = clamp(cfg.turnSeconds, 10, 30);
     if (cfg.decisionSeconds) c.decisionSeconds = clamp(cfg.decisionSeconds, 8, 20);
@@ -310,6 +425,11 @@
 
   P.startGame = function () {
     if (this.state.phase !== "lobby" || !this.teamsReady()) return;
+    // All four seats must be online to start.
+    var players = this.state.players;
+    for (var id in players) {
+      if (players[id].team && !players[id].connected) return;
+    }
     // Note: usedWords persists across games for this host session so a word is
     // never repeated until the host reloads the page.
     this.pendingDecider = null;
@@ -336,6 +456,8 @@
     s.ready = { red: false, blue: false };
     s.lastResult = null;
     s.message = null;
+    s.rerolling = false;
+    this.bump();
     s.deadline = Date.now() + s.config.decisionSeconds * 1000;
     this.schedule(this.resolveDecision, s.config.decisionSeconds * 1000);
     this.change();
@@ -343,9 +465,11 @@
 
   P.submitDecision = function (id, choice) {
     var s = this.state;
-    if (s.phase !== "decision") return;
+    if (s.phase !== "decision" || s.rerolling) return;
     var p = s.players[id];
     if (!p || p.role !== "giver") return;
+    // A giver's choice is final once locked in (the UI hides the buttons).
+    if (s.decisions[p.team]) return;
     var first = s.firstGiverTeam;
     var other = otherTeam(first);
 
@@ -368,7 +492,7 @@
       this.resolveDecision();
       return;
     }
-    // Once both givers have voted SKIP, cap the remaining countdown at 7s so a
+    // Once both givers have voted SKIP, cap the remaining countdown at 5s so a
     // doomed word doesn't linger — but still give a moment before the reroll.
     if (s.decisions[first] === "skip" && s.decisions[other] === "skip") {
       if (s.deadline - Date.now() > 5000) {
@@ -391,6 +515,10 @@
     // Skip only happens if BOTH givers skip.
     if (fc === "skip" && oc === "skip") {
       s.message = "Both givers skipped — new word!";
+      // Freeze the phase: no late taps may act on the outgoing word.
+      s.rerolling = true;
+      s.deadline = null;
+      this.bump();
       this.change();
       var self = this;
       this.schedule(function () {
@@ -411,6 +539,7 @@
     if (isStart) s.startingTeam = team;
     s.currentTeam = team;
     s.message = null;
+    this.bump();
     s.deadline = Date.now() + s.config.turnSeconds * 1000;
     this.schedule(this.timeoutTurn, s.config.turnSeconds * 1000);
     this.change();
@@ -421,6 +550,7 @@
     if (s.phase !== "turn") return;
     var giver = this.giverOf(s.currentTeam);
     if (!giver || giver.id !== id) return; // only the active giver decides
+    if (result !== "correct" && result !== "wrong") return;
     this.clearTimer();
     var team = s.currentTeam;
     if (result === "correct") {
@@ -467,6 +597,7 @@
   P.endRound = function (scoringTeam, points) {
     var s = this.state;
     s.phase = "roundEnd";
+    this.bump();
     // Next round is decided by the team that scored (else random next round).
     this.pendingDecider = scoringTeam || null;
     s.lastResult = { scoringTeam: scoringTeam, points: points, word: s.word };
@@ -496,24 +627,42 @@
   P.submitReady = function (id) {
     var s = this.state;
     if (s.phase !== "roundEnd" && s.phase !== "halftime") return;
+    // The final round auto-advances on its own timer; there is nothing to gate.
+    if (s.phase === "roundEnd" && s.round >= s.config.totalRounds) return;
     var p = s.players[id];
-    if (!p || p.role !== "giver") return;
+    if (!p || p.role !== "giver" || s.ready[p.team]) return;
     s.ready[p.team] = true;
     if (s.phase === "roundEnd") this.emitSound("next-turn");
-    if (s.ready.red && s.ready.blue) {
-      if (s.phase === "roundEnd") this.advanceFromRoundEnd();
-      else this.beginRound(s.round + 1);
-    } else {
-      this.change();
+    if (!this.checkReady()) this.change();
+  };
+
+  // Advance once every ONLINE giver is ready (an offline giver can't block
+  // the game). Returns true if it advanced.
+  P.checkReady = function () {
+    var s = this.state;
+    if (s.phase !== "roundEnd" && s.phase !== "halftime") return false;
+    if (s.phase === "roundEnd" && s.round >= s.config.totalRounds) return false;
+    var anyReady = false;
+    for (var i = 0; i < TEAMS.length; i++) {
+      var t = TEAMS[i];
+      var g = this.giverOf(t);
+      if (s.ready[t]) anyReady = true;
+      else if (g && g.connected) return false;
     }
+    if (!anyReady) return false;
+    if (s.phase === "roundEnd") this.advanceFromRoundEnd();
+    else this.beginRound(s.round + 1);
+    return true;
   };
 
   P.advanceFromRoundEnd = function () {
+    this.clearTimer();
     var s = this.state;
     var total = s.config.totalRounds;
     var halfPoint = Math.floor(total / 2);
     if (s.round >= total) {
       s.phase = "gameEnd";
+      this.bump();
       s.deadline = null;
       this.change();
       return;
@@ -522,6 +671,7 @@
       // Enter halftime: swap roles, then wait for the NEW givers to be ready.
       s.half = 2;
       s.phase = "halftime";
+      this.bump();
       this.swapRoles();
       s.ready = { red: false, blue: false };
       s.deadline = null;
@@ -559,8 +709,14 @@
     s.ready = { red: false, blue: false };
     s.lastResult = null;
     s.message = null;
+    s.rerolling = false;
     s.deadline = null;
+    this.bump();
     this.pendingDecider = null;
+    // Drop anyone who left during the game so their seat frees up.
+    for (var id in s.players) {
+      if (!s.players[id].connected) this.deletePlayer(id);
+    }
     this.change();
   };
 
@@ -575,7 +731,7 @@
     var me = state.players[playerId];
     var amGiver = me && me.role === "giver";
     if ((state.phase === "decision" || state.phase === "turn") && !amGiver) {
-      v.word = null; // guessers never see the live word
+      v.word = null; // guessers (and spectators) never see the live word
     }
     // Expose only locked-in status, not the actual choice — except SKIP, which
     // is shown openly so everyone sees who voted to skip.

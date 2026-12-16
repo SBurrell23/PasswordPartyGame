@@ -2,7 +2,13 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; media-src 'self'; connect-src 'self' https://0.peerjs.com wss://0.peerjs.com; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#23130a" />
     <title>Password — P2P Party Game</title>
     <link rel="icon" type="image/png" href="assets/imgs/hush.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -63,18 +69,23 @@
 
       <!-- Home / entry screen -->
       <section id="home" class="home">
+        <div class="card resume hidden" id="resume">
+          <span id="resumeText"></span>
+          <button id="resumeBtn" class="primary">Rejoin</button>
+          <button id="resumeDismiss" class="mini ghost" aria-label="Forget this game">Dismiss</button>
+        </div>
         <div class="home-grid">
           <div class="card home-card">
             <h2>Create a Lobby</h2>
             <p class="muted">You'll be the host. Share the room code with 3 friends.</p>
-            <label>Your name<input id="hostName" type="text" maxlength="20" placeholder="Host" /></label>
+            <label>Your name<input id="hostName" type="text" maxlength="20" placeholder="Host" autocomplete="nickname" /></label>
             <button id="createBtn" class="primary big">Create Lobby</button>
           </div>
           <div class="card home-card">
             <h2>Join a Lobby</h2>
             <p class="muted">Enter the room code your host shared.</p>
-            <label>Your name<input id="joinName" type="text" maxlength="20" placeholder="Player" /></label>
-            <label>Room code<input id="joinCode" type="text" maxlength="8" placeholder="ABCD" class="code-input" /></label>
+            <label>Your name<input id="joinName" type="text" maxlength="20" placeholder="Player" autocomplete="nickname" /></label>
+            <label>Room code<input id="joinCode" type="text" maxlength="8" placeholder="ABCD" class="code-input" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" /></label>
             <button id="joinBtn" class="primary big">Join Lobby</button>
           </div>
         </div>
@@ -99,7 +110,8 @@
       </footer>
     </div>
 
-    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+    <!-- PeerJS 1.5.4, vendored (was loaded from unpkg) -->
+    <script src="js/vendor/peerjs.min.js"></script>
     <script src="js/words.js"></script>
     <script src="js/net.js"></script>
     <script src="js/game.js"></script>

@@ -18,6 +18,16 @@
     });
   }
 
+  // State comes over the network; never trust it to be well-formed HTML.
+  function num(n) {
+    var x = Number(n);
+    return isFinite(x) ? Math.round(x) : 0;
+  }
+
+  function teamClass(team) {
+    return team === "red" || team === "blue" ? team : "";
+  }
+
   function playerAt(view, team, role) {
     var players = view.players;
     for (var id in players) {
@@ -68,17 +78,17 @@
       '<div class="scoreboard">' +
       '<div class="scoreboard-main">' +
       '<div class="score red"><span class="dot"></span>Red<b>' +
-      view.scores.red +
+      num(view.scores.red) +
       "</b></div>" +
       '<div class="round-info">Round ' +
-      view.round +
+      num(view.round) +
       " / " +
-      view.config.totalRounds +
+      num(view.config.totalRounds) +
       '<span class="half">Half ' +
-      view.half +
+      num(view.half) +
       "</span></div>" +
       '<div class="score blue"><span class="dot"></span>Blue<b>' +
-      view.scores.blue +
+      num(view.scores.blue) +
       "</b></div>" +
       "</div>" +
       '<div class="team-rosters">' +
@@ -93,7 +103,7 @@
     if (!view.deadline) return "";
     return (
       '<div class="timer" data-total="' +
-      seconds * 1000 +
+      num(seconds) * 1000 +
       '"><div class="timer-fill" id="timerFill"></div>' +
       '<span class="timer-text" id="timerText"></span></div>'
     );
@@ -137,9 +147,9 @@
 
   function lobby(view, ctx) {
     var me = view.players[ctx.myId] || {};
-    var roomCode = view.hostId;
+    var roomCode = String(view.roomCode || "");
     var shareUrl =
-      location.origin + location.pathname + "?room=" + roomCode;
+      location.origin + location.pathname + "?room=" + encodeURIComponent(roomCode);
     var unassigned = [];
     view.order.forEach(function (id) {
       var p = view.players[id];
@@ -155,7 +165,7 @@
 
     var cfg = view.config;
     var sliderRow = function (name, key, min, max, step, unit, disabled) {
-      var val = cfg[key];
+      var val = num(cfg[key]);
       return (
         '<label class="cfg-row' +
         (disabled ? " disabled" : "") +
@@ -211,6 +221,7 @@
       '<button class="mini" data-act="copyLink" data-link="' +
       esc(shareUrl) +
       '">Copy invite link</button>' +
+      '<button class="mini ghost" data-act="leaveGame">Leave</button>' +
       "</div>" +
       '<div class="name-row card"><label>Your name <input id="nameInput" type="text" maxlength="20" value="' +
       esc(me.name || "") +
@@ -267,7 +278,7 @@
           "</div>";
       body =
         '<div class="word-card ' +
-        me.team +
+        teamClass(me.team) +
         '"><div class="word-label">The word is</div><div class="the-word">' +
         esc(view.word) +
         "</div></div>" +
@@ -282,7 +293,7 @@
           "</div>";
       body =
         '<div class="word-card ' +
-        me.team +
+        teamClass(me.team) +
         '"><div class="word-label">The word is</div><div class="the-word">' +
         esc(view.word) +
         "</div></div>" +
@@ -297,12 +308,16 @@
         esc(starterName) +
         "</b> is deciding whether to play this word…</p>";
     }
+    if (view.message) {
+      // Both skipped: a new word is coming — hide the stale controls.
+      body = body.replace(/<div class="choices[\s\S]*$/, "");
+    }
 
     return (
       header(view) +
       '<div class="phase decision-phase">' +
       "<h2>Round " +
-      view.round +
+      num(view.round) +
       " — " +
       teamLabel(view.firstGiverTeam) +
       " decides</h2>" +
@@ -327,7 +342,7 @@
       : esc(name) + " " + (on ? "✓" : "…");
     return (
       '<span class="pill ' +
-      team +
+      teamClass(team) +
       (on ? " on" : "") +
       '">' +
       text +
@@ -350,7 +365,7 @@
     if (amActiveGiver) {
       main =
         '<div class="word-card ' +
-        team +
+        teamClass(team) +
         '"><div class="word-label">Give a one-word clue for</div><div class="the-word">' +
         esc(view.word) +
         "</div></div>" +
@@ -365,7 +380,7 @@
       // The other giver already knows the word.
       main =
         '<div class="word-card ' +
-        me.team +
+        teamClass(me.team) +
         ' dim"><div class="word-label">The word</div><div class="the-word">' +
         esc(view.word) +
         "</div></div>" +
@@ -379,17 +394,19 @@
         '<p class="turn-note big">' +
         (myTeamTurn
           ? "🎤 YOUR TURN — guess out loud!"
-          : "Opponent is guessing…") +
+          : me.team
+          ? "Opponent is guessing…"
+          : teamLabel(team) + " team is guessing…") +
         "</p>";
     }
 
     return (
       header(view) +
       '<div class="phase turn-phase ' +
-      team +
+      teamClass(team) +
       '-turn">' +
       '<h2 class="whose-turn ' +
-      team +
+      teamClass(team) +
       '">' +
       esc(giver ? giver.name : "") +
       " → " +
@@ -403,10 +420,10 @@
   }
 
   function turnTracker(view) {
-    var max = view.config.turnsPerTeam;
-    var full = view.config.fullPoints;
+    var max = Math.min(10, num(view.config.turnsPerTeam));
+    var full = num(view.config.fullPoints);
     function pips(team) {
-      var used = view.turnsUsed[team];
+      var used = num(view.turnsUsed[team]);
       var out = "";
       for (var i = 0; i < max; i++) {
         out +=
@@ -419,12 +436,12 @@
       '<div class="track red"><span>Red</span>' +
       pips("red") +
       '<em>worth ' +
-      Math.max(0, full - view.turnsUsed.red) +
+      Math.max(0, full - num(view.turnsUsed.red)) +
       " pts</em></div>" +
       '<div class="track blue"><span>Blue</span>' +
       pips("blue") +
       '<em>worth ' +
-      Math.max(0, full - view.turnsUsed.blue) +
+      Math.max(0, full - num(view.turnsUsed.blue)) +
       " pts</em></div>" +
       "</div>"
     );
@@ -484,11 +501,11 @@
     var isFinal = view.round >= view.config.totalRounds;
     var banner = scored
       ? '<div class="result-banner ' +
-        scored +
+        teamClass(scored) +
         '">' +
         teamLabel(scored) +
         " scores " +
-        r.points +
+        num(r.points) +
         " point" +
         (r.points === 1 ? "" : "s") +
         "!</div>"
@@ -501,7 +518,7 @@
       header(view) +
       '<div class="phase round-end">' +
       "<h2>Round " +
-      view.round +
+      num(view.round) +
       " complete</h2>" +
       '<div class="word-card reveal"><div class="word-label">The word was</div><div class="the-word">' +
       esc(r.word) +
@@ -525,11 +542,13 @@
       roleCard(view, "red") +
       roleCard(view, "blue") +
       "</div>" +
-      '<div class="banner">You are now the <b>' +
-      (me.role === "giver" ? "Clue Giver" : "Guesser") +
-      "</b> for " +
-      teamLabel(me.team) +
-      ".</div>" +
+      (me.team
+        ? '<div class="banner">You are now the <b>' +
+          (me.role === "giver" ? "Clue Giver" : "Guesser") +
+          "</b> for " +
+          teamLabel(me.team) +
+          ".</div>"
+        : '<div class="banner">You\'re watching this game.</div>') +
       readyPanel(view, ctx, "Start second half") +
       "</div>"
     );
@@ -568,27 +587,27 @@
         return (
           "<tr>" +
           "<td>" +
-          h.round +
+          num(h.round) +
           "</td>" +
           "<td>" +
-          h.half +
+          num(h.half) +
           "</td>" +
           "<td>" +
           esc(h.word) +
           "</td>" +
           '<td class="' +
-          (h.scoringTeam || "") +
+          teamClass(h.scoringTeam) +
           '">' +
           (h.scoringTeam ? teamLabel(h.scoringTeam) : "—") +
           "</td>" +
           "<td>" +
-          (h.points || 0) +
+          num(h.points) +
           "</td>" +
           '<td class="red">' +
-          h.turnsUsed.red +
+          num(h.turnsUsed && h.turnsUsed.red) +
           "</td>" +
           '<td class="blue">' +
-          h.turnsUsed.blue +
+          num(h.turnsUsed && h.turnsUsed.blue) +
           "</td>" +
           "</tr>"
         );
@@ -604,23 +623,24 @@
       "</div>" +
       '<div class="final-scores">' +
       '<div class="fs red">Red<b>' +
-      red +
+      num(red) +
       "</b></div>" +
       '<div class="fs blue">Blue<b>' +
-      blue +
+      num(blue) +
       "</b></div>" +
       "</div>" +
       '<div class="card stats"><h3>Round-by-round</h3>' +
-      '<table class="stats-table"><thead><tr>' +
-      "<th>Rd</th><th>Half</th><th>Word</th><th>Scored</th><th>Pts</th><th>Red&nbsp;tries</th><th>Blue&nbsp;tries</th>" +
+      '<div class="table-scroll"><table class="stats-table"><thead><tr>' +
+      "<th>Rd</th><th>Half</th><th>Word</th><th>Scored</th><th>Pts</th><th>Red tries</th><th>Blue tries</th>" +
       "</tr></thead><tbody>" +
       rows +
-      "</tbody></table>" +
+      "</tbody></table></div>" +
       '<p class="muted small legend">Tries = the number of clue attempts each team used that round. The first correct guess scores full points; every extra try (a wrong guess or a timed-out turn) lowers that round\'s points by one.</p>' +
       "</div>" +
       (isHost
         ? '<button class="primary big" data-act="returnLobby">Return to Lobby</button>'
         : '<div class="card muted center">Waiting for the host to return to the lobby…</div>') +
+      '<button class="mini ghost leave-end" data-act="leaveGame">Leave game</button>' +
       "</div>"
     );
   }
