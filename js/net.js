@@ -26,8 +26,9 @@
   var PEER_OPTS = { debug: 1 };
 
   var PING_MS = 3000; // heartbeat interval
-  var HOST_SILENCE_MS = 12000; // host drops a client silent this long
-  var CLIENT_SILENCE_MS = 10000; // client gives up on a host silent this long
+  // Generous: a hidden/background tab's timers can be throttled by the browser.
+  var HOST_SILENCE_MS = 30000; // host drops a client silent this long
+  var CLIENT_SILENCE_MS = 15000; // client gives up on a host silent this long
   var JOIN_TIMEOUT_MS = 15000; // max wait for a join to complete
   var MAX_CONNS = 12; // 4 players + spectators/reconnect overlap
   var RATE_WINDOW_MS = 1000;
@@ -145,7 +146,13 @@
         }
         if (++m.winCount > RATE_MAX) return; // flood: drop
       }
-      if (!data || typeof data !== "object" || data.type === "ping") return;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "ping") {
+        // Answer immediately: message events aren't throttled in background
+        // tabs the way timers are, so clients hear us even if we're hidden.
+        safeSend(conn, { type: "pong" });
+        return;
+      }
       self._emit("data", conn.peer, data);
     });
     var closed = false;
@@ -165,9 +172,14 @@
   Net.prototype._startHostHeartbeat = function () {
     var self = this;
     clearInterval(this.hbTimer);
+    var lastTick = Date.now();
     this.hbTimer = setInterval(function () {
       var now = Date.now();
+      var stalled = now - lastTick > PING_MS * 2.5;
+      lastTick = now;
       for (var id in self.conns) {
+        // Our own timer was paused (tab throttled/frozen): don't blame clients.
+        if (stalled && self.meta[id]) self.meta[id].lastSeen = now;
         var c = self.conns[id];
         var m = self.meta[id];
         if (m && now - m.lastSeen > HOST_SILENCE_MS) {
@@ -177,6 +189,22 @@
         safeSend(c, { type: "ping" });
       }
     }, PING_MS);
+  };
+
+  // Host: tell a client it was replaced by another tab/device, then drop it.
+  Net.prototype.kickPeer = function (peerId) {
+    var self = this;
+    var c = this.conns[peerId];
+    if (!c) return;
+    safeSend(c, { type: "kicked" });
+    delete this.conns[peerId];
+    delete this.meta[peerId];
+    setTimeout(function () {
+      try {
+        c.close();
+      } catch (e) {}
+    }, 500);
+    this._emit("peerclose", peerId);
   };
 
   // Host: drop a client's link (and report it as closed).
@@ -220,9 +248,14 @@
           settled = true;
           clearTimeout(joinTimer);
           lastHeard = Date.now();
+          var lastTick = Date.now();
           clearInterval(self.hbTimer);
           self.hbTimer = setInterval(function () {
-            if (Date.now() - lastHeard > CLIENT_SILENCE_MS) {
+            var now = Date.now();
+            // If this tab's timers were paused, give the host a fresh window.
+            if (now - lastTick > PING_MS * 2.5) lastHeard = now;
+            lastTick = now;
+            if (now - lastHeard > CLIENT_SILENCE_MS) {
               lostHost();
               return;
             }
@@ -232,7 +265,14 @@
         });
         conn.on("data", function (data) {
           lastHeard = Date.now();
-          if (!data || typeof data !== "object" || data.type === "ping") return;
+          if (!data || typeof data !== "object") return;
+          if (data.type === "ping" || data.type === "pong") return;
+          if (data.type === "kicked") {
+            lost = true;
+            clearInterval(self.hbTimer);
+            self._emit("kicked");
+            return;
+          }
           self._emit("data", roomCode, data);
         });
         var lost = false;

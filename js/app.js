@@ -15,8 +15,9 @@
 
   var CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   var HOST_PID = "host";
-  var SESSION_KEY = "pwparty.session.v1"; // localStorage: resumable game
-  var TOKEN_KEY = "pwparty.token.v1"; // sessionStorage: this tab's identity
+  // Resumable game: kept per tab (sessionStorage, survives reloads) and, as a
+  // fallback for when a phone browser throws the tab away, in localStorage.
+  var SESSION_KEY = "pwparty.session.v1";
   var SESSION_MAX_AGE = 6 * 60 * 60 * 1000;
   var HELLO_TIMEOUT_MS = 10000;
   var TAP_GUARD_MS = 350; // ignore taps right after the screen changes
@@ -31,6 +32,7 @@
   var lastSeq = null;
   var lastScreenChange = 0;
   var wakeLock = null;
+  var bc = null; // BroadcastChannel: lets tabs of this browser see each other
 
   // host-only identity maps
   var tokens = {}; // token -> playerId
@@ -81,31 +83,9 @@
     }
   }
 
-  function getTabToken() {
-    var ss = store("sessionStorage");
-    var t = null;
+  function readSession(kind) {
     try {
-      t = ss && ss.getItem(TOKEN_KEY);
-    } catch (e) {}
-    if (!t || !/^[0-9a-f]{32}$/.test(t)) {
-      t = randomHex(16);
-      try {
-        ss && ss.setItem(TOKEN_KEY, t);
-      } catch (e) {}
-    }
-    return t;
-  }
-
-  function setTabToken(t) {
-    myToken = t;
-    try {
-      store("sessionStorage").setItem(TOKEN_KEY, t);
-    } catch (e) {}
-  }
-
-  function loadSession() {
-    try {
-      var s = JSON.parse(store("localStorage").getItem(SESSION_KEY) || "null");
+      var s = JSON.parse(store(kind).getItem(SESSION_KEY) || "null");
       if (!s || !s.code || Date.now() - (s.ts || 0) > SESSION_MAX_AGE) return null;
       return s;
     } catch (e) {
@@ -113,17 +93,75 @@
     }
   }
 
+  // This tab's own game first; otherwise the browser-wide last game.
+  function loadSession() {
+    return readSession("sessionStorage") || readSession("localStorage");
+  }
+
   function saveSession(s) {
+    s.ts = Date.now();
+    var json = JSON.stringify(s);
     try {
-      s.ts = Date.now();
-      store("localStorage").setItem(SESSION_KEY, JSON.stringify(s));
+      store("sessionStorage").setItem(SESSION_KEY, json);
+    } catch (e) {}
+    try {
+      store("localStorage").setItem(SESSION_KEY, json);
     } catch (e) {}
   }
 
   function clearSession() {
+    ["sessionStorage", "localStorage"].forEach(function (k) {
+      try {
+        store(k).removeItem(SESSION_KEY);
+      } catch (e) {}
+    });
+  }
+
+  /* ---------------- other tabs of this browser (testing on one PC) ------- */
+
+  function inGame() {
+    return !!(currentView && (engine || client));
+  }
+
+  function setupTabChannel() {
+    if (!window.BroadcastChannel) return;
     try {
-      store("localStorage").removeItem(SESSION_KEY);
-    } catch (e) {}
+      bc = new BroadcastChannel("pwparty");
+    } catch (e) {
+      return;
+    }
+    bc.addEventListener("message", function (e) {
+      var m = e.data || {};
+      if (m.q === "who" && inGame()) {
+        bc.postMessage({
+          a: "here",
+          id: m.id,
+          code: engine ? roomCode : client.code,
+          role: engine ? "host" : "client",
+          token: engine ? null : myToken,
+        });
+      }
+    });
+  }
+
+  // Calls back with true if session `s` is already being played in another
+  // tab of this browser (so offering to "Rejoin" it here would clash).
+  function sessionLiveElsewhere(s, cb) {
+    if (!bc) return cb(false);
+    var id = randomHex(4);
+    var found = false;
+    function onAnswer(e) {
+      var m = e.data || {};
+      if (m.a !== "here" || m.id !== id) return;
+      if (s.role === "host" ? m.role === "host" && m.code === s.code : m.token === s.token)
+        found = true;
+    }
+    bc.addEventListener("message", onAnswer);
+    bc.postMessage({ q: "who", id: id });
+    setTimeout(function () {
+      bc.removeEventListener("message", onAnswer);
+      cb(found);
+    }, 300);
   }
 
   function errType(err) {
@@ -285,7 +323,7 @@
     if (oldPeer && oldPeer !== peerId) {
       delete peerToPlayer[oldPeer];
       delete playerToPeer[pid];
-      net.closePeer(oldPeer);
+      net.kickPeer(oldPeer);
     }
     peerToPlayer[peerId] = pid;
     playerToPeer[pid] = peerId;
@@ -350,6 +388,19 @@
     });
     net.on("hostclose", function () {
       if (client === c && c.gen === gen) beginReconnect();
+    });
+    net.on("kicked", function () {
+      // Our seat was claimed by another tab/device with the same identity.
+      // Stop here instead of fighting over it forever.
+      if (client !== c || c.gen !== gen) return;
+      stopClient();
+      if (net) net.destroy();
+      net = null;
+      try {
+        store("sessionStorage").removeItem(SESSION_KEY);
+      } catch (e) {}
+      showHome();
+      setStatus("You were signed out because this player joined from another tab or device.", true);
     });
 
     net
@@ -754,16 +805,17 @@
   function renderResume() {
     var box = $("resume");
     if (!box) return;
+    box.classList.add("hidden");
     var s = loadSession();
-    if (!s) {
-      box.classList.add("hidden");
-      return;
-    }
-    $("resumeText").textContent =
-      s.role === "host"
-        ? "You were hosting room " + s.code + "."
-        : "You were in room " + s.code + " as " + (s.name || "Player") + ".";
-    box.classList.remove("hidden");
+    if (!s) return;
+    sessionLiveElsewhere(s, function (live) {
+      if (live || inGame()) return;
+      $("resumeText").textContent =
+        s.role === "host"
+          ? "You were hosting room " + s.code + "."
+          : "You were in room " + s.code + " as " + (s.name || "Player") + ".";
+      box.classList.remove("hidden");
+    });
   }
 
   function resume() {
@@ -775,7 +827,7 @@
     if (s.role === "host" && s.engine) {
       createLobby(s.name, { code: s.code, saved: s });
     } else if (s.role === "client" && s.token) {
-      setTabToken(s.token);
+      myToken = s.token;
       joinLobby(s.code, s.name || "Player");
     }
   }
@@ -783,7 +835,8 @@
   /* ------------------------------- boot ------------------------------- */
 
   function boot() {
-    myToken = getTabToken();
+    myToken = randomHex(16);
+    setupTabChannel();
     try {
       sound = new SoundManager();
     } catch (e) {
@@ -802,8 +855,9 @@
     });
     $("joinBtn").addEventListener("click", function () {
       var name = GameEngine.cleanName($("joinName").value, "Player");
-      // A fresh join from this tab gets a fresh identity unless it's resuming.
-      setTabToken(getTabToken());
+      // A fresh join is always a fresh identity (only Rejoin reuses one), so
+      // duplicated tabs can never end up fighting over the same seat.
+      myToken = randomHex(16);
       joinLobby($("joinCode").value, name);
     });
     $("resumeBtn").addEventListener("click", resume);
