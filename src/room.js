@@ -124,6 +124,12 @@ export class Room extends DurableObject {
 
   /* --------------------------- HTTP / upgrade ------------------------- */
 
+  // RPC from the Worker: does this room exist? (Lets the Worker rate-limit
+  // connections to made-up codes before any socket is opened.)
+  async exists() {
+    return !!(this.meta && this.engine);
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
 

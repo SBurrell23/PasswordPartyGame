@@ -191,7 +191,12 @@
       })
       .catch(function (err) {
         setBusy(false);
-        setStatus("Could not create a lobby (" + errType(err) + "). Check your connection and try again.", true);
+        setStatus(
+          errType(err) === "rate"
+            ? "Too many lobbies created from your network. Wait a minute and try again."
+            : "Could not create a lobby (" + errType(err) + "). Check your connection and try again.",
+          true
+        );
       });
   }
 
@@ -308,6 +313,14 @@
       setStatus("That room is full.", true);
       return;
     }
+    if (t === "rate" && !g.gotState) {
+      stopGame();
+      setBusy(false);
+      setStatus("Too many attempts from your network. Wait a minute and try again.", true);
+      return;
+    }
+    // Rate-limited mid-game: keep retrying, but slowly.
+    if (t === "rate" && g) g.attempts = Math.max(g.attempts, 10);
     if (!g.gotState && !g.reconnecting) {
       // First connection failed: retry a few times quietly, then give up.
       if (g.attempts < 3) {

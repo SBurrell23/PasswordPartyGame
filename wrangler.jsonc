@@ -18,6 +18,19 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
 
+  // Per-IP abuse limits (counted per Cloudflare location, approximate).
+  // namespace_ids are shared across the whole Cloudflare account, so these
+  // are deliberately unusual numbers that won't collide with other projects.
+  "ratelimits": [
+    // New lobbies per IP.
+    { "name": "CREATE_LIMIT", "namespace_id": "47210", "simple": { "limit": 6, "period": 60 } },
+    // Room connections per IP (generous: 4 phones on one Wi-Fi reconnecting).
+    { "name": "CONNECT_LIMIT", "namespace_id": "47211", "simple": { "limit": 40, "period": 60 } },
+    // Connections to room codes that don't exist. Real players almost never
+    // do this; code-guessing bots do it constantly.
+    { "name": "MISS_LIMIT", "namespace_id": "47212", "simple": { "limit": 8, "period": 60 } }
+  ],
+
   // Live at https://password-party.<your-subdomain>.workers.dev
   "workers_dev": true,
 

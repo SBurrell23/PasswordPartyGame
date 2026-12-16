@@ -15,6 +15,9 @@ Everything runs on Cloudflare (free plan):
   over a WebSocket. Guessers never receive the live word.
 - **Browser** (`public/js/`) just renders what the room sends and sends taps.
 
+Abuse protection: per-IP limits (in `wrangler.jsonc`) on creating lobbies,
+connecting, and — strictest — trying room codes that don't exist.
+
 Because the game lives on the server, any phone (including the host's) can
 lock, lose signal or reload and come straight back into its seat.
 

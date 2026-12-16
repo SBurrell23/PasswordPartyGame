@@ -36,7 +36,7 @@
   // Ask the server for a new room. Resolves { code, hostKey }.
   Net.createRoom = function () {
     return fetch("/api/rooms", { method: "POST", cache: "no-store" }).then(function (r) {
-      if (!r.ok) throw { type: "server", status: r.status };
+      if (!r.ok) throw { type: r.status === 429 ? "rate" : "server", status: r.status };
       return r.json();
     });
   };
@@ -122,7 +122,13 @@
           return;
         }
         var type =
-          e.code === 4404 ? "no-room" : e.code === 4429 ? "full" : "closed";
+          e.code === 4404
+            ? "no-room"
+            : e.code === 4429
+            ? "full"
+            : e.code === 4430
+            ? "rate"
+            : "closed";
         finish({ type: type, code: e.code });
       };
       ws.onerror = function () {
