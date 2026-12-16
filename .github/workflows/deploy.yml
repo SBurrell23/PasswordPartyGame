@@ -1,19 +1,19 @@
-name: Deploy to GitHub Pages
+name: Redirect old GitHub Pages URL
 
-# Deploys the static site (index.html + css/ + js/) to GitHub Pages on every
-# push to the default branch. Also runnable manually from the Actions tab.
+# The game now runs on Cloudflare (see README). This only keeps the old
+# https://sburrell23.github.io/PasswordPartyGame/ address alive as a redirect.
+# Cloudflare deploys are done with `npm run deploy` (no secrets in this repo).
 on:
   push:
-    branches: [main, master]
+    branches: [main]
+    paths: ["gh-pages/**", ".github/workflows/deploy.yml"]
   workflow_dispatch:
 
-# Permissions required by the Pages deployment action.
 permissions:
   contents: read
   pages: write
   id-token: write
 
-# Allow one concurrent deployment; don't cancel an in-progress run.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -25,18 +25,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v6
-
-      - name: Upload site artifact
-        uses: actions/upload-pages-artifact@v5
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
-          # The site is served from the repository root.
-          path: .
-
-      - name: Deploy to GitHub Pages
-        id: deployment
+          path: gh-pages
+      - id: deployment
         uses: actions/deploy-pages@v5

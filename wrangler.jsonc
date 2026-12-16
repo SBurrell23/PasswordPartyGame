@@ -1,0 +1,35 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "password-party",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-09-01",
+
+  // Static site. Requests for /api/* and /ws/* go to the Worker first;
+  // everything else is served straight from /public.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/ws/*"]
+  },
+
+  // One Durable Object per game room. SQLite-backed (required on the free plan).
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+
+  // Live at https://password-party.<your-subdomain>.workers.dev
+  "workers_dev": true,
+
+  // ---- Custom domain (when you buy one) -------------------------------
+  // 1. Add the domain to your Cloudflare account.
+  // 2. Uncomment this block with your hostname and run `npm run deploy`.
+  // 3. Optionally set "workers_dev": false above to retire the .dev URL.
+  // The app has no hard-coded domain, so nothing else needs to change.
+  //
+  // "routes": [
+  //   { "pattern": "password.example.com", "custom_domain": true }
+  // ],
+
+  "observability": { "enabled": true }
+}

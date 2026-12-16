@@ -1,0 +1,14 @@
+{
+  "name": "password-party-game",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "npm test && wrangler deploy",
+    "test": "node test/engine.test.js",
+    "words": "node scripts/build-words.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.172.1"
+  }
+}

@@ -1,0 +1,15 @@
+# dependencies
+node_modules/
+
+# wrangler local state, caches and logs
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
