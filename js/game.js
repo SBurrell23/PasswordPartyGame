@@ -21,6 +21,7 @@
   }
 
   var LOBBY_GRACE_MS = 30000; // offline players keep their lobby seat this long
+  var SKIP_REVEAL_MS = 3000; // both skipped: word shown to all, then a new word
 
   // Player names arrive from untrusted peers: force a short single-line string.
   function cleanName(name, fallback) {
@@ -80,7 +81,7 @@
       if (s.rerolling) {
         this.schedule(function () {
           self.beginRound(s.round);
-        }, 1200);
+        }, left);
       } else {
         this.schedule(this.resolveDecision, left);
       }
@@ -492,16 +493,13 @@
       this.resolveDecision();
       return;
     }
-    // Once both givers have voted SKIP, cap the remaining countdown at 5s so a
-    // doomed word doesn't linger — but still give a moment before the reroll.
+    // Both givers voted SKIP: reveal the word to everyone right away.
     if (s.decisions[first] === "skip" && s.decisions[other] === "skip") {
-      if (s.deadline - Date.now() > 5000) {
-        s.deadline = Date.now() + 5000;
-        this.schedule(this.resolveDecision, 5000);
-      }
+      this.clearTimer();
+      this.resolveDecision();
+      return;
     }
-    // Otherwise (including a mutual SKIP) let the decision timer run out before
-    // resolving — so a skipped word isn't replaced instantly.
+    // A lone SKIP vote just waits for the decision timer.
     this.change();
   };
 
@@ -514,16 +512,17 @@
 
     // Skip only happens if BOTH givers skip.
     if (fc === "skip" && oc === "skip") {
-      s.message = "Both givers skipped — new word!";
-      // Freeze the phase: no late taps may act on the outgoing word.
+      s.message = "Both givers skipped!";
+      // Freeze the phase (no late taps may act on the outgoing word), show
+      // the word to everyone, and draw a new one exactly 3 seconds later.
       s.rerolling = true;
-      s.deadline = null;
+      s.deadline = Date.now() + SKIP_REVEAL_MS;
       this.bump();
       this.change();
       var self = this;
       this.schedule(function () {
         self.beginRound(s.round);
-      }, 1200);
+      }, SKIP_REVEAL_MS);
       return;
     }
 
@@ -730,8 +729,11 @@
     v.you = playerId;
     var me = state.players[playerId];
     var amGiver = me && me.role === "giver";
-    if ((state.phase === "decision" || state.phase === "turn") && !amGiver) {
-      v.word = null; // guessers (and spectators) never see the live word
+    // Guessers (and spectators) never see the live word — except once both
+    // givers have skipped it, when it's revealed to everyone.
+    var revealed = state.phase === "decision" && state.rerolling;
+    if ((state.phase === "decision" || state.phase === "turn") && !amGiver && !revealed) {
+      v.word = null;
     }
     // Expose only locked-in status, not the actual choice — except SKIP, which
     // is shown openly so everyone sees who voted to skip.

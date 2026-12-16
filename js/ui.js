@@ -308,9 +308,14 @@
         esc(starterName) +
         "</b> is deciding whether to play this word…</p>";
     }
-    if (view.message) {
-      // Both skipped: a new word is coming — hide the stale controls.
-      body = body.replace(/<div class="choices[\s\S]*$/, "");
+    if (view.rerolling) {
+      // Both givers skipped: everyone (guessers too) sees the skipped word
+      // for 3 seconds, then a new word is drawn.
+      body =
+        '<div class="word-card reveal"><div class="word-label">Both givers skipped</div><div class="the-word">' +
+        esc(view.word) +
+        "</div></div>" +
+        '<p class="decide-note">New word in a moment…</p>';
     }
 
     return (
@@ -321,13 +326,12 @@
       " — " +
       teamLabel(view.firstGiverTeam) +
       " decides</h2>" +
-      timerBlock(view, view.config.decisionSeconds) +
+      timerBlock(view, view.rerolling ? 3 : view.config.decisionSeconds) +
       '<div class="lock-status">' +
       lockPill(view, "red") +
       lockPill(view, "blue") +
       "</div>" +
       body +
-      (view.message ? '<div class="banner">' + esc(view.message) + "</div>" : "") +
       "</div>"
     );
   }
